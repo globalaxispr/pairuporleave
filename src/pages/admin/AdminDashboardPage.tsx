@@ -66,9 +66,9 @@ export function AdminDashboardPage() {
 
         if (IS_SUPABASE_READY) {
           const results = await Promise.all([
-            supabase.from("candidates").select("*", { count: "exact", head: true }),
-            supabase.from("candidates").select("*", { count: "exact", head: true }).eq("status", "active"),
-            supabase.from("candidates").select("current_score, total_votes, paid_votes, bonus_votes, penalty_points, candidate_type"),
+            supabase.from("candidates").select("*", { count: "exact", head: true }).eq("is_deleted", false),
+            supabase.from("candidates").select("*", { count: "exact", head: true }).eq("status", "active").eq("is_deleted", false),
+            supabase.from("candidates").select("current_score, total_votes, paid_votes, bonus_votes, penalty_points, candidate_type, is_deleted"),
             supabase.from("payments").select("amount").eq("status", "paid"),
             supabase.from("payments").select("amount, vote_quantity").eq("status", "paid").gte("created_at", today.toISOString()),
           ]);

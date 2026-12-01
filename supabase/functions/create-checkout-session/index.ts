@@ -225,7 +225,7 @@ Deno.serve(async (req) => {
     // Fetch and validate candidate server-side — all pricing is derived here, never trusted from client
     const { data: candidate, error: candErr } = await supabaseAdmin
       .from("candidates")
-      .select("id, name, display_name, candidate_type, status, category")
+      .select("id, name, display_name, candidate_type, status, is_deleted, category")
       .eq("id", candidate_id)
       .single();
 
@@ -236,7 +236,7 @@ Deno.serve(async (req) => {
       );
     }
 
-    if (candidate.status !== "active") {
+    if (candidate.is_deleted === true || candidate.status !== "active") {
       return new Response(
         JSON.stringify({ error: "This candidate is not currently accepting votes." }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
@@ -390,6 +390,27 @@ Deno.serve(async (req) => {
         competition_end_time: schedule?.end_time ?? "",
       },
     });
+
+    // Race-condition guard: re-verify candidate was not archived/paused while Stripe session was created
+    const { data: recheckCand } = await supabaseAdmin
+      .from("candidates")
+      .select("status, is_deleted")
+      .eq("id", candidate.id)
+      .maybeSingle();
+
+    if (!recheckCand || recheckCand.is_deleted === true || recheckCand.status !== "active") {
+      try {
+        await stripe.checkout.sessions.expire(session.id);
+      } catch (expireErr) {
+        console.warn("Could not expire race-condition Stripe session:", (expireErr as Error).message);
+      }
+      return new Response(
+        JSON.stringify({
+          error: "This candidate is no longer accepting votes. No payment was charged.",
+        }),
+        { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
 
     // Insert pending payment record with server-side computed pricing
     const { error: insertErr } = await supabaseAdmin.from("payments").insert({

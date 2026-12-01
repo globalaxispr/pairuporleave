@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { Helmet } from "react-helmet-async";
-import { Plus, Edit, Trash2, Pause, Play, Loader2, X, Upload, AlertCircle, Users, User, Gift, ShieldAlert, History } from "lucide-react";
-import { supabase, type Candidate, type CandidateType, fetchAdminCandidates, getCandidateScore, invalidateCandidatesCache, IS_SUPABASE_READY } from "@/lib/supabase";
+import { Plus, Edit, Trash2, Pause, Play, Loader2, X, Upload, AlertCircle, CheckCircle2, Archive, Users, User, Gift, ShieldAlert, History } from "lucide-react";
+import { supabase, type Candidate, type CandidateType, archiveCandidate, fetchAdminCandidates, getCandidateScore, invalidateCandidatesCache, IS_SUPABASE_READY } from "@/lib/supabase";
 import { formatNumber, slugify } from "@/lib/utils";
 import { AdminLayout } from "@/components/admin/AdminLayout";
 import { ScoreAdjustmentModal } from "@/components/admin/ScoreAdjustmentModal";
@@ -385,6 +385,10 @@ export function AdminCandidatesPage() {
   const [editTarget, setEditTarget] = useState<Candidate | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [viewFilter, setViewFilter] = useState<"active" | "archived" | "all">("active");
+  const [deleteTarget, setDeleteTarget] = useState<Candidate | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [actionBanner, setActionBanner] = useState<{ type: "success" | "error"; message: string } | null>(null);
 
   // Score Adjustment & History Modals
   const [adjustmentModal, setAdjustmentModal] = useState<{
@@ -513,29 +517,71 @@ export function AdminCandidatesPage() {
   }
 
   async function toggleStatus(c: Candidate) {
+    if (c.is_deleted) return;
     const newStatus = c.status === "active" ? "paused" : "active";
-    await supabase.from("candidates").update({ status: newStatus }).eq("id", c.id);
+    const { error } = await supabase.from("candidates").update({ status: newStatus }).eq("id", c.id);
+    if (error) {
+      setActionBanner({ type: "error", message: error.message || "Failed to update candidate status." });
+      return;
+    }
     invalidateCandidatesCache();
     await load();
   }
 
-  async function deleteCandidate(id: string) {
-    if (!confirm("Are you sure you want to delete this candidate? This cannot be undone.")) return;
-    await supabase.from("candidates").delete().eq("id", id);
-    invalidateCandidatesCache();
-    await load();
+  async function confirmArchiveCandidate() {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setActionBanner(null);
+    const targetName = deleteTarget.display_name || deleteTarget.name;
+    try {
+      const result = await archiveCandidate(deleteTarget.id);
+      if (!result.success) {
+        setActionBanner({
+          type: "error",
+          message: result.error || `Failed to delete ${targetName}.`,
+        });
+        setDeleteTarget(null);
+        return;
+      }
+      setDeleteTarget(null);
+      setActionBanner({
+        type: "success",
+        message: result.alreadyArchived
+          ? `${targetName} was already removed from the competition.`
+          : `${targetName} has been removed from the competition. All historical payments, votes, and financial records were preserved.`,
+      });
+      await load();
+    } catch (err) {
+      setActionBanner({
+        type: "error",
+        message: err instanceof Error ? err.message : "Failed to delete candidate.",
+      });
+      setDeleteTarget(null);
+    } finally {
+      setDeleting(false);
+    }
   }
+
+  const activeList = candidates.filter((c) => !c.is_deleted);
+  const archivedList = candidates.filter((c) => Boolean(c.is_deleted));
+  const visibleCandidates =
+    viewFilter === "active"
+      ? activeList
+      : viewFilter === "archived"
+      ? archivedList
+      : candidates;
 
   return (
     <AdminLayout>
       <Helmet><title>Candidates — Pair Up or Leave Admin</title></Helmet>
 
       {/* Header */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "2rem" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "1rem", marginBottom: "1.25rem" }}>
         <div>
           <h1 style={{ fontSize: "1.75rem", fontWeight: 800, color: "#24131A", margin: "0 0 0.25rem", letterSpacing: "-0.02em" }}>Candidates</h1>
           <p style={{ fontSize: "0.9375rem", color: "#6B6870", margin: 0 }}>
-            {candidates.length} total candidates ({candidates.filter((c) => c.candidate_type === "couple").length} couples, {candidates.filter((c) => c.candidate_type !== "couple").length} individual)
+            {activeList.length} in competition ({activeList.filter((c) => c.candidate_type === "couple").length} couples, {activeList.filter((c) => c.candidate_type !== "couple").length} individual)
+            {archivedList.length > 0 && ` · ${archivedList.length} archived`}
           </p>
         </div>
         <button className="btn-primary" onClick={() => { setEditTarget(null); setFormOpen(true); setFormError(null); }} aria-label="Add new candidate" id="add-candidate-btn">
@@ -543,6 +589,74 @@ export function AdminCandidatesPage() {
           Add Candidate
         </button>
       </div>
+
+      {/* Filter Tabs: Competition vs Archived */}
+      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1.25rem" }}>
+        {([
+          { key: "active", label: `Competition (${activeList.length})` },
+          { key: "archived", label: `Archived (${archivedList.length})` },
+          { key: "all", label: `All (${candidates.length})` },
+        ] as const).map((tab) => {
+          const isSelected = viewFilter === tab.key;
+          return (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => setViewFilter(tab.key)}
+              style={{
+                padding: "0.45rem 0.9rem",
+                borderRadius: 99,
+                fontSize: "0.8125rem",
+                fontWeight: 700,
+                cursor: "pointer",
+                border: `1.5px solid ${isSelected ? "#7A0C2E" : "#F0DCE2"}`,
+                background: isSelected ? "#7A0C2E" : "#FFFFFF",
+                color: isSelected ? "#FFFFFF" : "#6B6870",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "0.35rem",
+              }}
+            >
+              {tab.key === "archived" && <Archive size={13} />}
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Action Feedback Banner */}
+      {actionBanner && (
+        <div
+          role={actionBanner.type === "error" ? "alert" : "status"}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "0.75rem",
+            padding: "0.875rem 1rem",
+            borderRadius: 12,
+            marginBottom: "1.25rem",
+            background: actionBanner.type === "success" ? "#ECFDF5" : "#FEF2F2",
+            border: `1px solid ${actionBanner.type === "success" ? "#A7F3D0" : "#FECACA"}`,
+            color: actionBanner.type === "success" ? "#065F46" : "#991B1B",
+            fontSize: "0.875rem",
+            fontWeight: 600,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+            {actionBanner.type === "success" ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+            <span>{actionBanner.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionBanner(null)}
+            aria-label="Dismiss notification"
+            style={{ background: "transparent", border: "none", cursor: "pointer", color: "inherit", padding: 2, display: "flex" }}
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
 
       {/* Form modal */}
       {formOpen && (
@@ -600,15 +714,24 @@ export function AdminCandidatesPage() {
                 </tr>
               </thead>
               <tbody>
-                {candidates.map((c, i) => {
+                {visibleCandidates.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} style={{ padding: "2.5rem 1rem", textAlign: "center", color: "#6B6870", fontSize: "0.9375rem" }}>
+                      {viewFilter === "archived"
+                        ? "No archived candidates."
+                        : "No candidates found in this view."}
+                    </td>
+                  </tr>
+                ) : visibleCandidates.map((c, i) => {
                   const isCouple = c.candidate_type === "couple";
+                  const isArchived = Boolean(c.is_deleted);
                   const score = getCandidateScore(c);
                   const paid = c.paid_votes ?? c.total_votes ?? 0;
                   const bonus = c.bonus_votes ?? 0;
                   const penalty = c.penalty_points ?? 0;
 
                   return (
-                    <tr key={c.id} style={{ borderBottom: i < candidates.length - 1 ? "1px solid #FDF2F4" : "none" }}>
+                    <tr key={c.id} style={{ borderBottom: i < visibleCandidates.length - 1 ? "1px solid #FDF2F4" : "none", background: isArchived ? "#FAFAFB" : undefined }}>
                       <td style={{ padding: "1rem", display: "flex", alignItems: "center", gap: "0.75rem" }}>
                         {/* Avatar */}
                         <div style={{ width: 44, height: 44, borderRadius: 10, background: "linear-gradient(135deg, #7A0C2E, #E51B3E)", display: "flex", alignItems: "center", justifyContent: "center", color: "#fff", fontWeight: 700, fontSize: "0.875rem", flexShrink: 0, overflow: "hidden" }}>
@@ -661,56 +784,73 @@ export function AdminCandidatesPage() {
                       </td>
 
                       <td style={{ padding: "1rem" }}>
-                        <span className={`badge ${c.status === "active" ? "badge-green" : "badge-red"}`}>
-                          {c.status === "active" ? "Active" : "Paused"}
-                        </span>
+                        {isArchived ? (
+                          <div>
+                            <span className="badge" style={{ background: "#F3F4F6", color: "#4B5563", border: "1px solid #D1D5DB" }}>
+                              Archived
+                            </span>
+                            {c.deleted_at && (
+                              <div style={{ fontSize: "0.6875rem", color: "#6B6870", marginTop: "0.2rem" }}>
+                                {new Date(c.deleted_at).toLocaleDateString()}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className={`badge ${c.status === "active" ? "badge-green" : "badge-red"}`}>
+                            {c.status === "active" ? "Active" : "Paused"}
+                          </span>
+                        )}
                       </td>
 
                       {/* Score Actions */}
                       <td style={{ padding: "1rem" }}>
                         <div style={{ display: "flex", gap: "0.375rem", alignItems: "center" }}>
-                          <button
-                            onClick={() => setAdjustmentModal({ open: true, type: "ADMIN_ADD", candidate: c })}
-                            title="Give Points"
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: "0.25rem",
-                              padding: "0.3rem 0.6rem",
-                              border: "1px solid #F0DCE2",
-                              borderRadius: 8,
-                              background: "#FFE1E8",
-                              color: "#7A0C2E",
-                              fontSize: "0.75rem",
-                              fontWeight: 700,
-                              cursor: "pointer",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            <Gift size={13} />
-                            Give Points
-                          </button>
-                          <button
-                            onClick={() => setAdjustmentModal({ open: true, type: "ADMIN_REMOVE", candidate: c })}
-                            title="Remove Points"
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: "0.25rem",
-                              padding: "0.3rem 0.6rem",
-                              border: "1px solid #FECACA",
-                              borderRadius: 8,
-                              background: "#FEF2F2",
-                              color: "#DC2626",
-                              fontSize: "0.75rem",
-                              fontWeight: 700,
-                              cursor: "pointer",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            <ShieldAlert size={13} />
-                            Remove Points
-                          </button>
+                          {!isArchived && (
+                            <>
+                              <button
+                                onClick={() => setAdjustmentModal({ open: true, type: "ADMIN_ADD", candidate: c })}
+                                title="Give Points"
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "0.25rem",
+                                  padding: "0.3rem 0.6rem",
+                                  border: "1px solid #F0DCE2",
+                                  borderRadius: 8,
+                                  background: "#FFE1E8",
+                                  color: "#7A0C2E",
+                                  fontSize: "0.75rem",
+                                  fontWeight: 700,
+                                  cursor: "pointer",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                <Gift size={13} />
+                                Give Points
+                              </button>
+                              <button
+                                onClick={() => setAdjustmentModal({ open: true, type: "ADMIN_REMOVE", candidate: c })}
+                                title="Remove Points"
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "0.25rem",
+                                  padding: "0.3rem 0.6rem",
+                                  border: "1px solid #FECACA",
+                                  borderRadius: 8,
+                                  background: "#FEF2F2",
+                                  color: "#DC2626",
+                                  fontSize: "0.75rem",
+                                  fontWeight: 700,
+                                  cursor: "pointer",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                <ShieldAlert size={13} />
+                                Remove Points
+                              </button>
+                            </>
+                          )}
                           <button
                             onClick={() => setHistoryModal({ open: true, candidate: c })}
                             title="View Score History &amp; Ledger"
@@ -731,19 +871,107 @@ export function AdminCandidatesPage() {
 
                       {/* Manage */}
                       <td style={{ padding: "1rem" }}>
-                        <div style={{ display: "flex", gap: "0.375rem" }}>
-                          <button onClick={() => { setEditTarget(c); setFormOpen(true); setFormError(null); }} title="Edit" style={{ padding: "0.375rem", border: "1px solid #F0DCE2", borderRadius: 8, background: "#FFF8FA", cursor: "pointer", display: "flex" }}><Edit size={14} color="#6B6870" /></button>
-                          <button onClick={() => void toggleStatus(c)} title={c.status === "active" ? "Pause" : "Activate"} style={{ padding: "0.375rem", border: "1px solid #F0DCE2", borderRadius: 8, background: "#FFF8FA", cursor: "pointer", display: "flex" }}>
-                            {c.status === "active" ? <Pause size={14} color="#D97706" /> : <Play size={14} color="#16A34A" />}
-                          </button>
-                          <button onClick={() => void deleteCandidate(c.id)} title="Delete" style={{ padding: "0.375rem", border: "1px solid #FECACA", borderRadius: 8, background: "#FEF2F2", cursor: "pointer", display: "flex" }}><Trash2 size={14} color="#DC2626" /></button>
-                        </div>
+                        {isArchived ? (
+                          <span style={{ fontSize: "0.75rem", color: "#6B6870", fontWeight: 600 }}>
+                            Financial records preserved
+                          </span>
+                        ) : (
+                          <div style={{ display: "flex", gap: "0.375rem" }}>
+                            <button onClick={() => { setEditTarget(c); setFormOpen(true); setFormError(null); }} title="Edit" style={{ padding: "0.375rem", border: "1px solid #F0DCE2", borderRadius: 8, background: "#FFF8FA", cursor: "pointer", display: "flex" }}><Edit size={14} color="#6B6870" /></button>
+                            <button onClick={() => void toggleStatus(c)} title={c.status === "active" ? "Pause" : "Activate"} style={{ padding: "0.375rem", border: "1px solid #F0DCE2", borderRadius: 8, background: "#FFF8FA", cursor: "pointer", display: "flex" }}>
+                              {c.status === "active" ? <Pause size={14} color="#D97706" /> : <Play size={14} color="#16A34A" />}
+                            </button>
+                            <button
+                              onClick={() => { setActionBanner(null); setDeleteTarget(c); }}
+                              title="Delete Candidate"
+                              aria-label={`Delete ${c.display_name || c.name}`}
+                              style={{ padding: "0.375rem", border: "1px solid #FECACA", borderRadius: 8, background: "#FEF2F2", cursor: "pointer", display: "flex" }}
+                            >
+                              <Trash2 size={14} color="#DC2626" />
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Candidate Confirmation Modal */}
+      {deleteTarget && (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-candidate-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deleting) setDeleteTarget(null);
+          }}
+        >
+          <div className="modal-content" style={{ maxWidth: 480, width: "92vw" }}>
+            <div style={{ display: "flex", alignItems: "flex-start", gap: "0.875rem", marginBottom: "1rem" }}>
+              <div style={{ width: 42, height: 42, borderRadius: 12, background: "#FEF2F2", border: "1px solid #FECACA", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                <Trash2 size={20} color="#DC2626" />
+              </div>
+              <div style={{ flex: 1 }}>
+                <h2 id="delete-candidate-title" style={{ fontSize: "1.1875rem", fontWeight: 800, color: "#24131A", margin: "0 0 0.25rem" }}>
+                  Delete candidate?
+                </h2>
+                <div style={{ fontSize: "0.875rem", fontWeight: 700, color: "#7A0C2E" }}>
+                  {deleteTarget.display_name || deleteTarget.name}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                aria-label="Close dialog"
+                style={{ background: "#FFF8FA", border: "1px solid #F0DCE2", borderRadius: 8, cursor: deleting ? "not-allowed" : "pointer", padding: "0.375rem", display: "flex", opacity: deleting ? 0.5 : 1 }}
+              >
+                <X size={16} color="#6B6870" />
+              </button>
+            </div>
+
+            <p style={{ fontSize: "0.9rem", color: "#4B5563", lineHeight: 1.6, margin: "0 0 1.25rem" }}>
+              This candidate will be removed from the competition and will no longer receive new votes. All existing payments, paid votes, and financial records will be preserved. No automatic refunds will be issued.
+            </p>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.625rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void confirmArchiveCandidate()}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "0.4rem",
+                  padding: "0.625rem 1.125rem",
+                  borderRadius: 10,
+                  border: "1px solid #DC2626",
+                  background: "#DC2626",
+                  color: "#FFFFFF",
+                  fontSize: "0.875rem",
+                  fontWeight: 700,
+                  cursor: deleting ? "not-allowed" : "pointer",
+                  opacity: deleting ? 0.7 : 1,
+                }}
+              >
+                {deleting ? <Loader2 size={15} className="animate-spin" /> : <Trash2 size={15} />}
+                {deleting ? "Deleting..." : "Delete Candidate"}
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -227,6 +227,9 @@ export type Database = {
           person_one_photo_url: string | null;
           person_two_photo_url: string | null;
           display_name: string | null;
+          is_deleted?: boolean;
+          deleted_at?: string | null;
+          deleted_by?: string | null;
           created_at: string;
           updated_at: string;
         };
@@ -667,9 +670,9 @@ export function applyRealtimeCandidateToCache(raw?: Record<string, unknown> | nu
   }
 
   const updated = pickPublicFields(raw);
-  if (updated.status !== "active") {
+  if (raw.is_deleted === true || updated.status !== "active") {
     invalidateCandidatesCache();
-    return updated;
+    return { ...updated, status: "paused" };
   }
 
   if (candidatesMemCache) {
@@ -712,6 +715,7 @@ async function fetchAllPublicCandidatesInternal(): Promise<PublicCandidate[]> {
         .from("candidates")
         .select(PUBLIC_CANDIDATE_COLUMNS)
         .eq("status", "active")
+        .eq("is_deleted", false)
         .order("current_score", { ascending: false });
 
       if (!error && data) {
@@ -795,8 +799,12 @@ export async function fetchCandidateByIdSafe(id?: string | null): Promise<Public
         return pickPublicFields(viewRes.data as unknown as Record<string, unknown>);
       }
 
-      // 2. Rollout fallback: base candidates table
-      let query = supabase.from("candidates").select(PUBLIC_CANDIDATE_COLUMNS);
+      // 2. Rollout fallback: base candidates table (strictly active & non-archived)
+      let query = supabase
+        .from("candidates")
+        .select(PUBLIC_CANDIDATE_COLUMNS)
+        .eq("status", "active")
+        .eq("is_deleted", false);
       if (isUuid) {
         query = query.or(`id.eq.${id},slug.eq.${id}`);
       } else {
@@ -1541,6 +1549,71 @@ export async function updateCompetitionSchedule(
       success: false,
       data: current,
       error: `Network error saving to database: ${err?.message || "Unknown error"}`,
+    };
+  }
+}
+
+export interface ArchiveCandidateResult {
+  success: boolean;
+  alreadyArchived?: boolean;
+  deletedAt?: string | null;
+  error?: string;
+}
+
+/**
+ * Safely archives (soft-deletes) a candidate via the admin-only SECURITY DEFINER
+ * RPC `archive_candidate`. Never issues a physical DELETE and never modifies
+ * payments, votes, score_ledger, or Stripe transactions.
+ */
+export async function archiveCandidate(
+  candidateId: string,
+  reason?: string
+): Promise<ArchiveCandidateResult> {
+  if (!candidateId || typeof candidateId !== "string") {
+    return { success: false, error: "Invalid candidate ID." };
+  }
+
+  if (!IS_SUPABASE_READY) {
+    return { success: false, error: "Database connection is not configured." };
+  }
+
+  try {
+    const { data, error } = await supabase.rpc("archive_candidate", {
+      p_candidate_id: candidateId,
+      p_reason: reason ?? null,
+    });
+
+    if (error) {
+      if (error.message.includes("Forbidden") || error.code === "42501") {
+        return {
+          success: false,
+          error: "Forbidden: Only authorized administrators can delete candidates.",
+        };
+      }
+      if (error.message.includes("Candidate not found")) {
+        return { success: false, error: "Candidate not found." };
+      }
+      return {
+        success: false,
+        error: error.message || "Failed to delete candidate.",
+      };
+    }
+
+    const res = (data ?? {}) as Record<string, unknown>;
+    if (!res.success) {
+      return { success: false, error: "Unexpected response while archiving candidate." };
+    }
+
+    invalidateCandidatesCache();
+    return {
+      success: true,
+      alreadyArchived: Boolean(res.already_archived),
+      deletedAt: (res.deleted_at as string | null) ?? null,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : "Network error while deleting candidate.",
     };
   }
 }

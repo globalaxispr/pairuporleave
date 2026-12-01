@@ -96,7 +96,7 @@ export default async function handler(
       const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || "";
       if (supabaseAnonKey) {
         const resp = await fetch(
-          `${supabaseUrl}/rest/v1/candidates?id=eq.${candidateId}&select=id,name,display_name`,
+          `${supabaseUrl}/rest/v1/public_candidates?id=eq.${candidateId}&select=id,name,display_name`,
           {
             headers: {
               apikey: supabaseAnonKey,
