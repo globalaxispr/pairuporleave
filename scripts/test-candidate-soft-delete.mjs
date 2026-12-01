@@ -426,11 +426,17 @@ async function run() {
     assert.ok(rows.some((r) => r.is_deleted === true && r.name === "Paid Votes Ind"));
   });
 
-  await test("18. Public views & audit log remain secure (anon read-only on public_candidates, audit log immutable)", async () => {
+  await test("18. Public views, reactivation guard & audit log remain secure", async () => {
     await db.exec(`SET ROLE anon; SET "request.jwt.claim.role" = 'anon'; RESET "request.jwt.claim.sub";`);
     await assert.rejects(() => db.query(`UPDATE public.public_candidates SET current_score = 99999 WHERE id=$1;`, [cActive]), /permission denied/i);
     await assert.rejects(() => db.query(`SELECT * FROM public.candidate_admin_audit_log;`), /permission denied/i);
     await db.exec(`RESET ROLE;`);
+
+    // Archived candidate cannot be reactivated accidentally via ordinary editing
+    await db.exec(`SET ROLE authenticated; SET "request.jwt.claim.role" = 'authenticated'; SET "request.jwt.claim.sub" = '${adminId}';`);
+    await assert.rejects(() => db.query(`UPDATE public.candidates SET status = 'active' WHERE id=$1;`, [cCouple]), /Archived candidates cannot be reactivated/i);
+    await db.exec(`RESET ROLE;`);
+
     await assert.rejects(() => db.query(`DELETE FROM public.candidate_admin_audit_log;`), /immutable/i);
   });
 
@@ -464,10 +470,14 @@ async function run() {
     assert.equal(payAfter.refund_status, "full");
     assert.equal(payAfter.manual_review_required, true);
 
-    // Non-destructive rollback succeeds cleanly
-    await db.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, "21_candidate_soft_delete_down.sql"), "utf-8"));
+    // Safe non-destructive rollback (stored outside supabase/migrations) succeeds without exposing archived candidates
+    await db.exec(fs.readFileSync(path.join(ROOT_DIR, "supabase", "rollbacks", "21_candidate_soft_delete_down.sql"), "utf-8"));
     const stillThere = (await db.query(`SELECT COUNT(*)::int AS cnt FROM public.candidates WHERE is_deleted = true;`)).rows[0].cnt;
     assert.equal(stillThere, 5);
+    await db.exec(`SET ROLE anon; SET "request.jwt.claim.role" = 'anon'; RESET "request.jwt.claim.sub";`);
+    const pubAfterRollback = (await db.query(`SELECT id FROM public.public_candidates;`)).rows.map((r) => r.id);
+    await db.exec(`RESET ROLE;`);
+    assert.deepEqual(pubAfterRollback, [cActive]);
   });
 
   console.log(`\n=========================================================================`);

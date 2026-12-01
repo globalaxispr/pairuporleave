@@ -40,6 +40,33 @@ GRANT SELECT (is_deleted) ON TABLE public.candidates TO anon;
 -- (all archival must flow through public.archive_candidate RPC)
 -- Note: Migration 20 already scoped authenticated UPDATE to explicit profile columns only.
 
+-- Prevent accidental reactivation of archived candidates through ordinary candidate editing
+-- NOTE: Must be SECURITY INVOKER so current_user reflects the calling role (authenticated vs postgres).
+CREATE OR REPLACE FUNCTION public.prevent_archived_candidate_reactivation()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path TO 'public', 'pg_temp'
+AS $function$
+BEGIN
+  IF OLD.is_deleted = true AND (NEW.is_deleted = false OR NEW.status = 'active') THEN
+    IF current_user NOT IN ('postgres', 'supabase_admin') THEN
+      RAISE EXCEPTION 'Archived candidates cannot be reactivated through ordinary editing.' USING ERRCODE = '42501';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+
+ALTER FUNCTION public.prevent_archived_candidate_reactivation() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.prevent_archived_candidate_reactivation() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_prevent_archived_candidate_reactivation ON public.candidates;
+CREATE TRIGGER trg_prevent_archived_candidate_reactivation
+  BEFORE UPDATE ON public.candidates
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_archived_candidate_reactivation();
+
 -- 3. Exclude archived candidates from public RLS policy and public_candidates view
 DROP POLICY IF EXISTS "Public can view active candidates" ON public.candidates;
 CREATE POLICY "Public can view active candidates"
